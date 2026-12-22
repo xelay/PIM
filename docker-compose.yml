@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pim
+      POSTGRES_USER: ${PIM_DB_USER:?Set PIM_DB_USER in .env}
+      POSTGRES_PASSWORD: ${PIM_DB_PASSWORD:?Set PIM_DB_PASSWORD in .env}
+    volumes:
+      - pim-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PIM_PORT: 8080
+      PIM_DB_URL: jdbc:postgresql://db:5432/pim
+      PIM_DB_USER: ${PIM_DB_USER:?Set PIM_DB_USER in .env}
+      PIM_DB_PASSWORD: ${PIM_DB_PASSWORD:?Set PIM_DB_PASSWORD in .env}
+      PIM_ADMIN_USER: ${PIM_ADMIN_USER:?Set PIM_ADMIN_USER in .env}
+      PIM_ADMIN_PASSWORD: ${PIM_ADMIN_PASSWORD:?Set PIM_ADMIN_PASSWORD in .env}
+      PIM_ANALYST_USER: ${PIM_ANALYST_USER:-analyst}
+      PIM_ANALYST_PASSWORD: ${PIM_ANALYST_PASSWORD:-}
+      PIM_ENCRYPTION_KEY: ${PIM_ENCRYPTION_KEY:?Set PIM_ENCRYPTION_KEY in .env}
+      PIM_SMTP_HOST: ${PIM_SMTP_HOST:?Set PIM_SMTP_HOST in .env}
+      PIM_SMTP_PORT: ${PIM_SMTP_PORT:-587}
+      PIM_SMTP_USER: ${PIM_SMTP_USER:?Set PIM_SMTP_USER in .env}
+      PIM_SMTP_PASSWORD: ${PIM_SMTP_PASSWORD:?Set PIM_SMTP_PASSWORD in .env}
+      PIM_EMAIL_FROM: ${PIM_EMAIL_FROM:?Set PIM_EMAIL_FROM in .env}
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+    ports:
+      - "${PIM_BIND_ADDRESS:-127.0.0.1}:${PIM_HOST_PORT:-8080}:8080"
+volumes:
+  pim-postgres:

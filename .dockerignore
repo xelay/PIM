@@ -1,0 +1,7 @@
+.git
+.env
+target/
+data/
+BRD/
+docs/
+*.log

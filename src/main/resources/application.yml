@@ -1,0 +1,49 @@
+server:
+  port: ${PIM_PORT:8080}
+  forward-headers-strategy: framework
+spring:
+  application:
+    name: pim
+  datasource:
+    url: ${PIM_DB_URL:jdbc:h2:file:./data/pim;MODE=PostgreSQL;DB_CLOSE_ON_EXIT=FALSE}
+    username: ${PIM_DB_USER:sa}
+    password: ${PIM_DB_PASSWORD:}
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  quartz:
+    job-store-type: memory
+    auto-startup: true
+    properties:
+      org.quartz.scheduler.instanceName: PIMScheduler
+      org.quartz.threadPool.threadCount: 3
+  jackson:
+    default-property-inclusion: non_null
+  mail:
+    host: ${PIM_SMTP_HOST:}
+    port: ${PIM_SMTP_PORT:587}
+    username: ${PIM_SMTP_USER:}
+    password: ${PIM_SMTP_PASSWORD:}
+    properties:
+      mail.smtp.auth: ${PIM_SMTP_AUTH:true}
+      mail.smtp.starttls.enable: ${PIM_SMTP_STARTTLS:true}
+      mail.smtp.connectiontimeout: ${PIM_SMTP_TIMEOUT_MS:5000}
+      mail.smtp.timeout: ${PIM_SMTP_TIMEOUT_MS:5000}
+      mail.smtp.writetimeout: ${PIM_SMTP_TIMEOUT_MS:5000}
+pim:
+  mail:
+    from: ${PIM_EMAIL_FROM:pim@localhost}
+  admin:
+    username: ${PIM_ADMIN_USER:admin}
+    password: ${PIM_ADMIN_PASSWORD:}
+  analyst:
+    username: ${PIM_ANALYST_USER:analyst}
+    password: ${PIM_ANALYST_PASSWORD:}
+  encryption-key: ${PIM_ENCRYPTION_KEY:}
+  scanner:
+    max-pages: ${PIM_SCAN_MAX_PAGES:1000}
+    navigation-timeout-ms: ${PIM_NAVIGATION_TIMEOUT_MS:30000}
+    max-resource-bytes: ${PIM_MAX_RESOURCE_BYTES:5242880}
+logging:
+  level:
+    ru.pim: INFO

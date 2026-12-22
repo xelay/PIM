@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light"><title>PIM — контроль целостности страниц</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div id="login" class="login-screen hidden">
+    <form id="login-form" class="login-card">
+      <div class="brand-mark large">P<span>·</span></div>
+      <p class="eyebrow">PAGE INTEGRITY MONITORING</p><h1>Войдите в PIM</h1>
+      <p class="muted">Локальная учётная запись сервиса.</p>
+      <label>Имя пользователя<input id="login-user" autocomplete="username" required></label>
+      <label>Пароль<input id="login-password" type="password" autocomplete="current-password" required></label>
+      <button class="button primary full" type="submit">Войти</button><p id="login-error" class="form-error"></p>
+    </form>
+  </div>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview"><span class="brand-mark">P<span>·</span></span><span class="brand-name">PIM<small>security observability</small></span></a>
+      <div class="workspace-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+      <nav id="navigation">
+        <button class="nav-link active" data-view="overview"><span class="nav-icon">◫</span>Обзор</button>
+        <button class="nav-link" data-view="sites"><span class="nav-icon">◎</span>Сайты и страницы</button>
+        <button class="nav-link" data-view="scripts"><span class="nav-icon">⌘</span>Скрипты и WASM</button>
+        <button class="nav-link" data-view="headers"><span class="nav-icon">⇥</span>HTTP-заголовки</button>
+        <button class="nav-link" data-view="events"><span class="nav-icon">◉</span>События <span class="nav-count" id="event-badge">0</span></button>
+        <button class="nav-link" data-view="reports"><span class="nav-icon">▤</span>Отчёты</button>
+      </nav>
+      <div class="sidebar-spacer"></div>
+      <div class="sidebar-status"><span class="status-dot"></span><div>Сервис активен<small>Контроль в своём контуре</small></div></div>
+      <button class="nav-link" data-view="admin"><span class="nav-icon">⚙</span>Администрирование</button>
+      <div class="sidebar-user"><span class="avatar" id="user-avatar">P</span><div><strong id="user-name">Пользователь</strong><small>локальная учётная запись</small></div><button id="logout" title="Выйти">↗</button></div>
+    </aside>
+    <main class="main-area">
+      <header class="topbar"><div class="crumb"><span>Мониторинг безопасности</span><b>/</b><strong id="crumb-title">Обзор</strong></div><div class="topbar-right"><span class="environment"><i></i>Внутренний контур</span><span class="top-divider"></span><span class="today" id="today"></span></div></header>
+      <div class="page-content">
+        <section class="view active" id="view-overview">
+          <div class="page-heading"><div><p class="eyebrow">ОБЩАЯ СВОДКА</p><h1>Обзор целостности</h1><p class="muted">Состояние публичного охвата и последние изменения.</p></div><button class="button primary" data-action="new-site"><span>＋</span>Подключить сайт</button></div>
+          <div class="stat-grid" id="stats"></div>
+          <div class="section-heading"><div><h2>Охват мониторинга</h2><p class="muted">Последняя проверка и доступность страниц по каждому сайту.</p></div><button class="text-button" data-nav="sites">Все сайты <span>→</span></button></div>
+          <div id="coverage" class="coverage-list"></div>
+          <div class="section-heading event-heading"><div><h2>Требуют решения</h2><p class="muted">Новые ресурсы и изменения, ожидающие проверки сотрудником ИБ.</p></div><button class="text-button" data-nav="events">Открыть события <span>→</span></button></div>
+          <div id="recent-events" class="event-list"></div>
+        </section>
+        <section class="view" id="view-sites">
+          <div class="page-heading"><div><p class="eyebrow">ОБЛАСТЬ КОНТРОЛЯ</p><h1>Сайты и страницы</h1><p class="muted">Домены, глубина обхода, доступы и расписание проверок.</p></div><button class="button primary" data-action="new-site"><span>＋</span>Подключить сайт</button></div>
+          <div class="toolbar"><div class="search-box"><span>⌕</span><input id="site-search" placeholder="Поиск по сайту или домену"></div><span class="toolbar-note" id="site-count"></span></div>
+          <div id="site-table" class="table-card"></div>
+        </section>
+        <section class="view" id="view-scripts">
+          <div class="page-heading"><div><p class="eyebrow">РЕЕСТР РЕСУРСОВ</p><h1>Скрипты и WASM</h1><p class="muted">SHA-256, текущее состояние и утверждённые эталоны.</p></div><button class="button secondary" data-action="export">↓ Выгрузить реестр</button></div>
+          <div class="toolbar"><div class="search-box"><span>⌕</span><input id="script-search" placeholder="Поиск URL"></div><div class="segmented"><button class="selected" data-kind="">Все</button><button data-kind="JS">JS</button><button data-kind="WASM">WASM</button><button data-kind="IFRAME">iframe</button></div></div>
+          <div id="resource-table" class="table-card"></div>
+        </section>
+        <section class="view" id="view-headers">
+          <div class="page-heading"><div><p class="eyebrow">ЗАЩИТНЫЕ ПАРАМЕТРЫ</p><h1>HTTP-заголовки</h1><p class="muted">Сохранённые заголовки ответов документов и ресурсов.</p></div><button class="button secondary" data-action="export">↓ Выгрузить реестр</button></div>
+          <div class="toolbar"><div class="search-box"><span>⌕</span><input id="header-search" placeholder="Поиск по URL"></div><span class="toolbar-note">CSP · HSTS · X-Frame-Options · другие</span></div>
+          <div id="header-table" class="table-card"></div>
+        </section>
+        <section class="view" id="view-events">
+          <div class="page-heading"><div><p class="eyebrow">РАЗБОР ОТКЛОНЕНИЙ</p><h1>События безопасности</h1><p class="muted">Технический статус сканирования и решение ИБ показаны отдельно.</p></div></div>
+          <div class="toolbar"><div class="segmented" id="event-filter"><button class="selected" data-status="OPEN">Открытые</button><button data-status="INCIDENT">Инциденты</button><button data-status="APPROVED">Подтверждённые</button><button data-status="">Все</button></div><span id="events-count" class="toolbar-note"></span></div>
+          <div id="event-table" class="table-card"></div>
+        </section>
+        <section class="view" id="view-reports">
+          <div class="page-heading"><div><p class="eyebrow">ДОКАЗАТЕЛЬСТВА И АУДИТ</p><h1>Отчёты</h1><p class="muted">Выгрузка инвентаря и сводки по покрытию и решениям.</p></div></div>
+          <div class="report-grid"><article class="report-card"><div class="report-icon">▤</div><div><h2>Реестр ресурсов</h2><p class="muted">Список JS, WASM, iframe и заголовков с текущими и утверждёнными SHA-256.</p><button class="button primary" data-action="export-xlsx">Скачать XLSX <span>↓</span></button> <button class="button secondary" data-action="export">CSV</button></div></article><article class="report-card"><div class="report-icon">◷</div><div><h2>Покрытие и решения</h2><p class="muted">Сайты, результат обходов, открытые события и обоснования решений.</p><button class="button primary" data-action="export-pdf">Скачать PDF <span>↓</span></button></div></article><article class="report-card"><div class="report-icon">≡</div><div><h2>Журнал действий</h2><p class="muted">Создание сайтов, запуски проверок и решения сотрудников ИБ.</p><button id="show-audit" class="button secondary">Открыть журнал <span>→</span></button></div></article><article class="report-card"><div class="report-icon">✉</div><div><h2>Уведомления</h2><p class="muted">Журнал попыток email-доставки и состояние SMTP.</p><button id="show-notifications" class="button secondary">Открыть журнал <span>→</span></button></div></article></div>
+          <div id="audit-table" class="table-card hidden"></div>
+          <div id="notification-table" class="table-card hidden"></div>
+          <div class="notice"><span>i</span><p>Сервис хранит исходный код наблюдаемых скриптов и HTTP-заголовки. Снимки страниц не создаются. Период хранения настраивается при эксплуатации; рекомендуемая политика проекта — 12 месяцев.</p></div>
+        </section>
+        <section class="view" id="view-admin">
+          <div class="page-heading"><div><p class="eyebrow">НАСТРОЙКИ СЕРВИСА</p><h1>Администрирование</h1><p class="muted">Уведомления для внутреннего Мессенджера Экспресс.</p></div><span class="pill neutral">MVP · заглушка</span></div>
+          <form id="webhook-form" class="settings-card"><div class="settings-title"><div class="report-icon">↗</div><div><h2>Мессенджер Экспресс</h2><p class="muted">Провайдер express.corp. Отправка станет активной после подключения согласованного API-контракта.</p></div></div><label class="toggle-row"><span><strong>Включить настройку webhook</strong><small>Пока сохраняется только конфигурация, сообщения не отправляются.</small></span><input id="webhook-enabled" type="checkbox"><i class="toggle"></i></label><label>Endpoint<input id="webhook-endpoint" placeholder="https://express.corp/…"></label><label>Секрет <input id="webhook-secret" type="password" placeholder="Оставьте пустым, чтобы не менять"></label><div class="form-footer"><span id="webhook-state" class="muted">Загрузка настроек…</span><button class="button primary" type="submit">Сохранить</button></div></form>
+          <div class="settings-card compact"><div><p class="eyebrow">ДОСТУП</p><h2>Локальные учётные записи</h2><p class="muted">Администратор задаётся переменными окружения. Сотрудник ИБ может быть добавлен через конфигурацию запуска. Второй фактор не входит в MVP.</p></div></div>
+          <div class="settings-card"><div class="settings-title"><div class="report-icon">⊘</div><div><h2>Правила игнорирования уведомлений</h2><p class="muted">Ресурс остаётся в реестре и событиях. Правило подавляет только email-уведомление до истечения срока.</p></div><button id="new-ignore-rule" class="button secondary">＋ Новое правило</button></div><div id="ignore-rule-table"></div></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
