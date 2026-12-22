@@ -6,7 +6,8 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.quartz.CronExpression;
+import java.util.Locale;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -26,10 +27,11 @@ public class SiteService {
 
     public List<Map<String, Object>> list() {
         return jdbc.query("SELECT s.*, (SELECT MAX(started_at) FROM scans sc WHERE sc.site_id=s.id) last_scan, " +
-                "(SELECT status FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC LIMIT 1) last_status, " +
-                "(SELECT pages_total FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC LIMIT 1) last_pages_total, " +
-                "(SELECT pages_verified FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC LIMIT 1) last_pages_verified, " +
-                "(SELECT COUNT(*) FROM events e WHERE e.site_id=s.id AND e.status='OPEN') open_events FROM sites s ORDER BY s.name",
+                "(SELECT id FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC,id DESC LIMIT 1) last_scan_id, " +
+                "(SELECT status FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC,id DESC LIMIT 1) last_status, " +
+                "(SELECT pages_total FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC,id DESC LIMIT 1) last_pages_total, " +
+                "(SELECT pages_verified FROM scans sc WHERE sc.site_id=s.id ORDER BY started_at DESC,id DESC LIMIT 1) last_pages_verified, " +
+                "(SELECT COUNT(*) FROM events e WHERE e.site_id=s.id AND e.status IN ('OPEN','IN_PROGRESS')) open_events FROM sites s ORDER BY s.name",
                 (rs, n) -> {
                     Map<String, Object> row = new LinkedHashMap<>();
                     row.put("id", rs.getLong("id")); row.put("name", rs.getString("name")); row.put("url", rs.getString("base_url"));
@@ -38,6 +40,7 @@ public class SiteService {
                     row.put("notificationEmail", rs.getString("notification_email"));
                     row.put("enabled", rs.getBoolean("enabled")); row.put("lastScan", rs.getTimestamp("last_scan")); row.put("lastScanStatus", rs.getString("last_status"));
                     row.put("archived",rs.getBoolean("archived"));
+                    row.put("lastScanId",rs.getObject("last_scan_id"));
                     row.put("lastPagesTotal", (Integer)rs.getObject("last_pages_total")); row.put("lastPagesVerified", (Integer)rs.getObject("last_pages_verified"));
                     row.put("openEvents", rs.getInt("open_events")); return row;
                 });
@@ -59,67 +62,97 @@ public class SiteService {
         }, id);
     }
 
-    public long create(Map<String, Object> body) {
+    private record Settings(String name, String url, String starts, int depth, String cron,
+                            String type, String ciphertext, String email) {}
+
+    private Settings validate(Map<String, Object> body) {
         String name = requiredText(body, "name", 160);
-        String url = requiredText(body, "url", 2048);
-        URI uri = urlPolicy.validateHttpUrl(url);
-        List<String> starts = startUrls(body.get("startUrls"), uri);
+        URI base = urlPolicy.validateHttpUrl(requiredText(body, "url", 2048));
+        List<String> starts = startUrls(body.get("startUrls"), base);
         int depth = number(body.getOrDefault("maxDepth", 3), "maxDepth");
         if (depth < 0 || depth > 12) throw new IllegalArgumentException("Maximum depth must be between 0 and 12");
-        String cron = text(body.getOrDefault("scheduleCron", "0 0 2 ? * MON"));
-        if (!CronExpression.isValidExpression(cron)) throw new IllegalArgumentException("Schedule must be a valid Quartz cron expression");
-        String type = text(body.getOrDefault("authType", "NONE")).toUpperCase();
+        String cron = text(body.getOrDefault("scheduleCron", "0 0 2 ? * MON")).trim();
+        SiteScheduleService.validateSchedule(cron);
         String email = email(body.get("notificationEmail"));
-        if(email==null)throw new IllegalArgumentException("A notification email is required for each monitored site");
-        if (!List.of("NONE", "BASIC", "TOKEN", "COOKIES", "HEADERS").contains(type)) throw new IllegalArgumentException("Unsupported access profile type");
-        @SuppressWarnings("unchecked") Map<String, Object> auth = body.get("auth") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+        if (email == null) throw new IllegalArgumentException("A notification email is required for each monitored site");
+        String type = text(body.getOrDefault("authType", "NONE")).toUpperCase(Locale.ROOT);
+        if (!List.of("NONE", "BASIC", "TOKEN", "COOKIES", "HEADERS").contains(type))
+            throw new IllegalArgumentException("Unsupported access profile type");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> auth = body.get("auth") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
         validateAuth(type, auth);
-        String authJson = auth.isEmpty() ? "" : write(auth);
+        String authJson = type.equals("NONE") ? "" : write(auth);
         if (authJson.length() > 16000) throw new IllegalArgumentException("Access profile is too large");
-        String sealed = type.equals("NONE") || auth.isEmpty() ? null : crypto.encrypt(authJson);
-        org.springframework.jdbc.support.KeyHolder key = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        return new Settings(name, base.toString(), write(starts), depth, cron, type, crypto.encrypt(authJson), email);
+    }
+
+    public long create(Map<String, Object> body) {
+        Settings site = validate(body);
+        var key = new GeneratedKeyHolder();
         jdbc.update(connection -> {
-            java.sql.PreparedStatement ps = connection.prepareStatement("INSERT INTO sites(name, base_url, start_urls, max_depth, schedule_cron, auth_type, auth_ciphertext,notification_email) VALUES(?,?,?,?,?,?,?,?)", java.sql.Statement.RETURN_GENERATED_KEYS);
-            ps.setString(1, name); ps.setString(2, uri.toString()); ps.setString(3, write(starts)); ps.setInt(4, depth); ps.setString(5, cron); ps.setString(6, type); ps.setString(7, sealed); ps.setString(8,email); return ps;
+            var ps = connection.prepareStatement("""
+                    INSERT INTO sites(name,base_url,start_urls,max_depth,schedule_cron,auth_type,auth_ciphertext,notification_email)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    """, new String[]{"id"});
+            ps.setString(1, site.name());
+            ps.setString(2, site.url());
+            ps.setString(3, site.starts());
+            ps.setInt(4, site.depth());
+            ps.setString(5, site.cron());
+            ps.setString(6, site.type());
+            ps.setString(7, site.ciphertext());
+            ps.setString(8, site.email());
+            return ps;
         }, key);
         return JdbcIds.generatedId(key);
     }
 
     public void update(long id, Map<String, Object> body) {
-        SiteRecord existing = get(id); if (existing == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
+        SiteRecord existing = get(id);
+        if (existing == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
         Map<String, Object> merged = new LinkedHashMap<>();
-        merged.put("name", body.getOrDefault("name", existing.name())); merged.put("url", body.getOrDefault("url", existing.baseUrl()));
-        merged.put("startUrls", body.getOrDefault("startUrls", existing.startUrls()));
-        merged.put("maxDepth", body.getOrDefault("maxDepth", existing.maxDepth())); merged.put("scheduleCron", body.getOrDefault("scheduleCron", existing.scheduleCron()));
-        merged.put("authType", body.getOrDefault("authType", existing.authType())); merged.put("auth", body.getOrDefault("auth", existing.auth()));
-        merged.put("notificationEmail", body.getOrDefault("notificationEmail", jdbc.queryForObject("SELECT notification_email FROM sites WHERE id=?", String.class,id)));
-        String name = requiredText(merged, "name", 160); URI uri = urlPolicy.validateHttpUrl(requiredText(merged, "url", 2048));
-        List<String> starts = startUrls(merged.get("startUrls"), uri);
-        int depth = number(merged.get("maxDepth"), "maxDepth"); if (depth < 0 || depth > 12) throw new IllegalArgumentException("Maximum depth must be between 0 and 12");
-        String cron = text(merged.get("scheduleCron")); if (!CronExpression.isValidExpression(cron)) throw new IllegalArgumentException("Schedule must be a valid Quartz cron expression");
-        String type = text(merged.get("authType")).toUpperCase();
-        String email = email(merged.get("notificationEmail"));
-        @SuppressWarnings("unchecked") Map<String, Object> auth = merged.get("auth") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
-        validateAuth(type, auth);
-        String authJson = auth.isEmpty() ? "" : write(auth);
-        if (authJson.length() > 16000) throw new IllegalArgumentException("Access profile is too large");
-        jdbc.update("UPDATE sites SET name=?,base_url=?,start_urls=?,max_depth=?,schedule_cron=?,auth_type=?,auth_ciphertext=?,notification_email=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                name, uri.toString(), write(starts), depth, cron, type, type.equals("NONE") || auth.isEmpty() ? null : crypto.encrypt(authJson), email, id);
+        merged.put("name", existing.name());
+        merged.put("url", existing.baseUrl());
+        merged.put("startUrls", existing.startUrls().stream().filter(url -> !url.equals(existing.baseUrl())).toList());
+        merged.put("maxDepth", existing.maxDepth());
+        merged.put("scheduleCron", existing.scheduleCron());
+        merged.put("authType", existing.authType());
+        merged.put("notificationEmail", jdbc.queryForObject("SELECT notification_email FROM sites WHERE id=?", String.class, id));
+        merged.putAll(body);
+        if (!body.containsKey("auth") && existing.authType().equalsIgnoreCase(text(merged.get("authType")))
+                && urlPolicy.isSameOrigin(existing.baseUrl(), text(merged.get("url")).trim())) {
+            merged.put("auth", existing.auth());
+        }
+        Settings site = validate(merged);
+        int updated = jdbc.update("""
+                UPDATE sites SET name=?,base_url=?,start_urls=?,max_depth=?,schedule_cron=?,auth_type=?,
+                    auth_ciphertext=?,notification_email=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND archived=FALSE
+                """, site.name(), site.url(), site.starts(), site.depth(), site.cron(), site.type(), site.ciphertext(), site.email(), id);
+        if (updated == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
     }
 
     public void delete(long id) {
-        if (jdbc.update("UPDATE sites SET enabled=FALSE,archived=TRUE,updated_at=CURRENT_TIMESTAMP WHERE id=? AND archived=FALSE", id) == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
+        int updated = jdbc.update("UPDATE sites SET enabled=FALSE,archived=TRUE,updated_at=CURRENT_TIMESTAMP WHERE id=? AND archived=FALSE", id);
+        if (updated == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
     }
 
     private void validateAuth(String type, Map<String, Object> auth) {
         if (type.equals("BASIC") && (text(auth.get("username")).isBlank() || text(auth.get("password")).isBlank())) throw new IllegalArgumentException("Basic access needs username and password");
         if (type.equals("TOKEN") && (text(auth.get("headerName")).isBlank() || text(auth.get("token")).isBlank())) throw new IllegalArgumentException("Token access needs a header name and token");
         if (type.equals("TOKEN")) {
-            validateHeaderName(text(auth.get("headerName")));
+            String header = text(auth.get("headerName"));
+            if (!header.equalsIgnoreCase("Authorization")) validateHeaderName(header);
             validateHeaderValue(text(auth.get("token")));
         }
-        if (type.equals("COOKIES") && text(auth.get("cookies")).isBlank()) throw new IllegalArgumentException("Cookie access needs at least one cookie");
-        if (type.equals("COOKIES")) validateHeaderValue(text(auth.get("cookies")));
+        if (type.equals("COOKIES")) {
+            String cookies = text(auth.get("cookies"));
+            validateHeaderValue(cookies);
+            if (cookies.replace(";", "").isBlank()) throw new IllegalArgumentException("Cookie access needs at least one cookie");
+            for (String part : cookies.split(";")) {
+                if (part.isBlank()) continue;
+                if (part.trim().indexOf('=') <= 0) throw new IllegalArgumentException("Use name=value pairs for cookies");
+            }
+        }
         if (type.equals("BASIC")) { validateHeaderValue(text(auth.get("username"))); validateHeaderValue(text(auth.get("password"))); }
         if (type.equals("HEADERS")) {
             if (!(auth.get("headers") instanceof Map<?, ?> map) || map.isEmpty()) throw new IllegalArgumentException("Custom header access needs at least one header");
@@ -137,10 +170,13 @@ public class SiteService {
     }
     private List<String> startUrls(Object value, URI base) {
         java.util.ArrayList<String> candidates = new java.util.ArrayList<>(); candidates.add(base.toString());
+        if (value != null && !(value instanceof List<?>) && !(value instanceof String))
+            throw new IllegalArgumentException("Direct URLs must be a list or text");
         if (value instanceof List<?> list) list.forEach(item -> { if (item != null && !item.toString().isBlank()) candidates.add(item.toString().trim()); });
         else if (value instanceof String text) for (String line : text.split("\\R")) if (!line.isBlank()) candidates.add(line.trim());
         java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
         for (String candidate : candidates) {
+            if (candidate.length() > 2048) throw new IllegalArgumentException("Direct URL is too long");
             URI target = urlPolicy.validateHttpUrl(candidate);
             if (!urlPolicy.isSameOrigin(base.toString(), target.toString())) throw new IllegalArgumentException("Direct URLs must use the configured website origin");
             unique.add(target.toString());

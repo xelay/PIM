@@ -3,7 +3,6 @@ package ru.pim.app.service;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -21,11 +20,18 @@ public class IgnoreRuleService {
     private final AuditService audit;
     public IgnoreRuleService(JdbcTemplate jdbc,UrlPolicy policy,AuditService audit){this.jdbc=jdbc;this.policy=policy;this.audit=audit;}
 
-    public List<Map<String,Object>> list(){return lower(jdbc.queryForList("SELECT r.*,s.name site_name FROM ignore_rules r JOIN sites s ON s.id=r.site_id ORDER BY r.active DESC,r.created_at DESC"));}
+    public List<Map<String,Object>> list() {
+        return lower(jdbc.queryForList("""
+                SELECT r.id,r.site_id,r.match_type,r.pattern,r.rationale,r.author,r.include_descendants,
+                    (r.active AND r.expires_at>CURRENT_TIMESTAMP) active,r.created_at,r.expires_at,
+                    r.disabled_at,r.disabled_by,s.name site_name
+                FROM ignore_rules r JOIN sites s ON s.id=r.site_id ORDER BY active DESC,r.created_at DESC
+                """));
+    }
 
     public Map<String,Object> create(Map<String,Object> body,Authentication auth){
         long siteId=number(body.get("siteId"),"siteId");
-        if(jdbc.queryForList("SELECT id FROM sites WHERE id=?",siteId).isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Site not found");
+        if(jdbc.queryForList("SELECT id FROM sites WHERE id=? AND archived=FALSE",siteId).isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Site not found");
         String type=text(body.get("matchType")).toUpperCase(Locale.ROOT);String pattern=text(body.get("pattern")).trim();
         if(!List.of("URL","SHA256","KEY").contains(type))throw new IllegalArgumentException("Match type must be URL, SHA256 or KEY");
         if(pattern.isBlank()||pattern.length()>4096)throw new IllegalArgumentException("Enter a match value no longer than 4096 characters");

@@ -4,6 +4,7 @@ import org.quartz.Job;
 import org.quartz.JobExecutionContext;
 import org.springframework.beans.factory.annotation.Autowired;
 
+@org.quartz.DisallowConcurrentExecution
 public class SiteScanJob implements Job {
     @Autowired private ScanService scanService;
     @Override public void execute(JobExecutionContext context) {

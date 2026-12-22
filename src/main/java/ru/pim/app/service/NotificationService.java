@@ -16,8 +16,11 @@ public class NotificationService {
     private final JdbcTemplate jdbc;
     private final JavaMailSender mailSender;
     private final String from;
-    public NotificationService(JdbcTemplate jdbc, ObjectProvider<JavaMailSender> sender, @Value("${pim.mail.from:pim@localhost}") String from) {
-        this.jdbc = jdbc; this.mailSender = sender.getIfAvailable(); this.from = from;
+    public NotificationService(JdbcTemplate jdbc, ObjectProvider<JavaMailSender> sender,
+            @Value("${pim.mail.from:pim@localhost}") String from, @Value("${spring.mail.host:}") String host) {
+        this.jdbc = jdbc;
+        this.mailSender = host.isBlank() ? null : sender.getIfAvailable();
+        this.from = from;
     }
 
     public void event(long siteId, long eventId, String title, String kind, String url) {
@@ -28,7 +31,10 @@ public class NotificationService {
     }
 
     public Map<String,Object> test(long siteId) {
-        String recipient = jdbc.queryForObject("SELECT notification_email FROM sites WHERE id=?", String.class, siteId);
+        String recipient = jdbc.query("SELECT notification_email FROM sites WHERE id=? AND archived=FALSE", rs -> {
+            if (!rs.next()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Site not found");
+            return rs.getString(1);
+        }, siteId);
         if (recipient == null || recipient.isBlank()) throw new IllegalArgumentException("Set a notification email for this site first");
         return deliver(siteId, null, recipient, "PIM: проверка email", "Тестовое сообщение PIM. SMTP-канал доступен.");
     }

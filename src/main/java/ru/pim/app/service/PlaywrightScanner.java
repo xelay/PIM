@@ -3,7 +3,11 @@ package ru.pim.app.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Frame;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Request;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.options.Cookie;
 import com.microsoft.playwright.options.WaitUntilState;
@@ -22,7 +26,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import ru.pim.app.domain.SiteRecord;
@@ -39,65 +42,103 @@ public class PlaywrightScanner {
             @Value("${pim.scanner.max-pages:1000}") int maxPages,
             @Value("${pim.scanner.navigation-timeout-ms:30000}") int timeoutMs,
             @Value("${pim.scanner.max-resource-bytes:5242880}") int maxResourceBytes) {
-        this.policy = policy; this.json = json; this.maxPages = maxPages; this.timeoutMs = timeoutMs; this.maxResourceBytes = maxResourceBytes;
+        if (maxPages < 1 || timeoutMs < 1 || maxResourceBytes < 1)
+            throw new IllegalArgumentException("Scanner limits must be positive");
+        this.policy = policy;
+        this.json = json;
+        this.maxPages = Math.min(maxPages, 1000);
+        this.timeoutMs = timeoutMs;
+        this.maxResourceBytes = maxResourceBytes;
     }
 
     public ScanResult scan(SiteRecord site) {
-        Map<String, ScanObservation> evidence = new ConcurrentHashMap<>();
+        Map<String, ScanObservation> evidence = new LinkedHashMap<>();
         List<String> errors = new ArrayList<>();
-        Set<String> visited = new LinkedHashSet<>();
-        URI base;
-        try { base = policy.validateHttpUrl(site.baseUrl()); }
-        catch (Exception ex) { return new ScanResult(List.of(), 0, 0, 1, safeMessage(ex)); }
+        Set<String> discovered = new LinkedHashSet<>();
         Deque<QueuedUrl> queue = new ArrayDeque<>();
-        for (String start : site.startUrls()) queue.add(new QueuedUrl(start, 0));
+        try {
+            policy.validateHttpUrl(site.baseUrl());
+            for (String start : site.startUrls()) enqueue(site, start, 0, queue, discovered);
+        } catch (Exception ex) { return new ScanResult(List.of(), 0, 0, 1, safeMessage(ex)); }
+
         int verified = 0;
-        try (Playwright playwright = Playwright.create()) {
-            Browser browser = playwright.chromium().launch(new BrowserTypeOptions().options());
-            try (BrowserContext context = browser.newContext()) {
-                configureCookies(context, site);
-                configureRoutes(context, site);
-                context.onResponse(response -> captureResponse(response, evidence));
-                queueSitemapPages(context,site,queue);
-                while (!queue.isEmpty() && visited.size() < maxPages) {
-                    QueuedUrl next = queue.removeFirst();
-                    URI pageUri;
-                    try {
-                        pageUri = policy.canonicalHttpUrl(next.url());
-                        if (!policy.isSameOrigin(site.baseUrl(), pageUri.toString()) || !pageUri.getScheme().startsWith("http")) continue;
-                        policy.requirePublicHost(pageUri.getHost());
-                    } catch (Exception ex) { continue; }
-                    String normalized = pageUri.toString();
-                    if (!visited.add(normalized)) continue;
-                    try (Page page = context.newPage()) {
-                        page.setDefaultNavigationTimeout(timeoutMs);
-                        var response = page.navigate(normalized, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                        if (response == null) { errors.add(normalized + " did not return a document response"); continue; }
-                        if (response.status() == 401 || response.status() == 403) { errors.add(normalized + " access denied (HTTP " + response.status() + ")"); continue; }
-                        if (response.status() >= 400) { errors.add(normalized + " returned HTTP " + response.status()); continue; }
-                        if (isLoginPage(page)) { errors.add(normalized + " appears to show a login form; page is unverified"); continue; }
-                        verified++;
-                        collectInlineScripts(page, normalized, evidence);
-                        collectFrames(page, evidence);
-                        if (next.depth() < site.maxDepth()) {
-                            Object links = page.evaluate("Array.from(document.querySelectorAll('a[href]')).map(a => a.href)");
-                            if (links instanceof List<?> list) for (Object link : list) {
-                                String candidate;
-                                try { candidate = policy.canonicalHttpUrl(link.toString()).toString(); } catch (IllegalArgumentException ex) { continue; }
-                                if (policy.isSameOrigin(site.baseUrl(), candidate) && !visited.contains(candidate)) queue.addLast(new QueuedUrl(candidate, next.depth() + 1));
-                            }
-                        }
-                    } catch (Exception ex) {
-                        errors.add(normalized + " " + safeMessage(ex));
-                    }
+        try (Playwright playwright = Playwright.create();
+             Browser browser = playwright.chromium().launch(new BrowserTypeOptions().options());
+             BrowserContext context = browser.newContext()) {
+            configureCookies(context, site);
+            configureRoutes(context, site);
+            queueSitemapPages(context, site, queue, discovered, errors);
+            int attempted = 0;
+            while (!queue.isEmpty() && attempted < maxPages) {
+                QueuedUrl next = queue.removeFirst();
+                attempted++;
+                try (Page page = context.newPage()) {
+                    if (inspectPage(page, site, next, queue, discovered, evidence, errors)) verified++;
+                } catch (Exception ex) {
+                    errors.add(policy.redactSensitiveUrl(next.url()) + " " + safeMessage(ex));
                 }
-            } finally { browser.close(); }
+            }
+            if (!queue.isEmpty()) errors.add("Page limit reached, skipped " + queue.size() + " pages");
         } catch (Exception ex) {
             errors.add("Browser scan failed: " + safeMessage(ex));
         }
         List<ScanObservation> observations = evidence.values().stream().sorted(Comparator.comparing(ScanObservation::kind).thenComparing(ScanObservation::url)).toList();
         String message = errors.isEmpty() ? "Scan completed" : String.join("; ", errors.stream().limit(8).toList());
-        return new ScanResult(observations, visited.size(), verified, errors.size(), message);
+        return new ScanResult(observations, discovered.size(), verified, errors.size(), message);
+    }
+
+    private void enqueue(SiteRecord site, String url, int depth, Deque<QueuedUrl> queue, Set<String> discovered) {
+        URI target = policy.canonicalHttpUrl(url);
+        if (!policy.isSameOrigin(site.baseUrl(), target.toString())) return;
+        String normalized = target.getRawPath().isEmpty() ? target.resolve("/" + (target.getRawQuery() == null
+                ? "" : "?" + target.getRawQuery())).toString() : target.toString();
+        if (discovered.add(normalized)) queue.addLast(new QueuedUrl(normalized, depth));
+    }
+
+    private boolean inspectPage(Page page, SiteRecord site, QueuedUrl next, Deque<QueuedUrl> queue,
+                                Set<String> discovered, Map<String,ScanObservation> evidence, List<String> errors) {
+        // Keep responses page-local until the document has passed the access check.
+        List<Response> responses = new ArrayList<>();
+        Set<Request> pending = new LinkedHashSet<>();
+        List<String> failed = new ArrayList<>();
+        page.onResponse(responses::add);
+        page.onRequest(request -> { if (monitored(request)) pending.add(request); });
+        page.onRequestFinished(pending::remove);
+        page.onRequestFailed(request -> {
+            if (pending.remove(request)) failed.add(policy.redactSensitiveUrl(request.url()) + " failed to load");
+        });
+        page.setDefaultNavigationTimeout(timeoutMs);
+        Response response = page.navigate(next.url(), new Page.NavigateOptions().setWaitUntil(WaitUntilState.LOAD));
+        if (response == null || !response.ok() || !policy.isSameOrigin(site.baseUrl(), page.url()) || isLoginPage(page)) {
+            String reason = response == null ? "no response" : !response.ok() ? "HTTP " + response.status()
+                    : !policy.isSameOrigin(site.baseUrl(), page.url()) ? "redirected outside site" : "login form";
+            errors.add(policy.redactSensitiveUrl(next.url()) + " unverified: " + reason);
+            return false;
+        }
+        // Allow scripts inserted during load to finish, without waiting forever for background traffic.
+        try {
+            page.waitForLoadState(LoadState.NETWORKIDLE, new Page.WaitForLoadStateOptions().setTimeout(Math.min(timeoutMs, 1500)));
+        } catch (com.microsoft.playwright.TimeoutError ignored) { }
+        errors.addAll(failed);
+        for (Request request : pending) errors.add(policy.redactSensitiveUrl(request.url()) + " did not finish loading");
+        for (Response item : List.copyOf(responses)) {
+            if (!pending.contains(item.request())) captureResponse(item, evidence, errors);
+        }
+        collectInlineScripts(page.mainFrame(), next.url(), evidence, errors);
+        collectFrames(page, evidence, errors);
+        if (next.depth() < site.maxDepth()) {
+            Object links = page.evaluate("Array.from(document.querySelectorAll('a[href]')).map(a => a.href)");
+            if (links instanceof List<?> list) for (Object link : list) {
+                try { enqueue(site, link.toString(), next.depth() + 1, queue, discovered); }
+                catch (IllegalArgumentException ignored) { /* Not a crawlable link. */ }
+            }
+        }
+        return true;
+    }
+
+    private boolean monitored(Request request) {
+        return request.resourceType().equals("document") || request.resourceType().equals("script")
+                || request.url().toLowerCase(Locale.ROOT).matches(".*\\.wasm(?:[?#].*)?$");
     }
 
     private record QueuedUrl(String url, int depth) { }
@@ -108,7 +149,7 @@ public class PlaywrightScanner {
     }
 
     public Map<String, Object> testAccess(SiteRecord site) {
-        URI uri = policy.validateHttpUrl(site.baseUrl());
+        policy.validateHttpUrl(site.baseUrl());
         try (Playwright playwright = Playwright.create()) {
             Browser browser = playwright.chromium().launch(new BrowserTypeOptions().options());
             try (BrowserContext context = browser.newContext()) {
@@ -117,12 +158,18 @@ public class PlaywrightScanner {
                 for (String target : site.startUrls()) try (Page page = context.newPage()) {
                     page.setDefaultNavigationTimeout(Math.min(timeoutMs, 15000));
                     var response = page.navigate(target, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                    int status = response == null ? 0 : response.status(); boolean accessible = response != null && status >= 200 && status < 400;
-                    if (accessible && isLoginPage(page)) accessible = false;
+                    int status = response == null ? 0 : response.status();
+                    boolean login = response != null && response.ok() && isLoginPage(page);
+                    boolean accessible = response != null && response.ok() && !login && policy.isSameOrigin(site.baseUrl(), page.url());
                     allAccessible &= accessible;
-                    checks.add(Map.of("url", policy.redactSensitiveUrl(target), "accessible", accessible, "httpStatus", status, "title", page.title() == null ? "" : page.title(), "loginPage", !accessible && status >= 200 && status < 400));
+                    checks.add(Map.of("url", policy.redactSensitiveUrl(target), "accessible", accessible,
+                            "httpStatus", status, "title", page.title(), "loginPage", login));
+                } catch (Exception ex) {
+                    allAccessible = false;
+                    checks.add(Map.of("url", policy.redactSensitiveUrl(target), "accessible", false,
+                            "httpStatus", 0, "title", "", "loginPage", false, "message", safeMessage(ex)));
                 }
-                return Map.of("accessible", allAccessible, "httpStatus", checks.isEmpty() ? 0 : checks.get(0).get("httpStatus"),
+                return Map.of("accessible", allAccessible && !checks.isEmpty(), "httpStatus", checks.isEmpty() ? 0 : checks.get(0).get("httpStatus"),
                         "checks", checks, "message", checks.stream().filter(c -> Boolean.TRUE.equals(c.get("accessible"))).count() + "/" + checks.size() + " direct URLs accessible");
             } finally { browser.close(); }
         } catch (Exception ex) { return Map.of("accessible", false, "httpStatus", 0, "title", "", "message", safeMessage(ex)); }
@@ -134,7 +181,10 @@ public class PlaywrightScanner {
                 String target = route.request().url();
                 URI requestUri = URI.create(target);
                 if (requestUri.getScheme() == null || (!requestUri.getScheme().equalsIgnoreCase("http") && !requestUri.getScheme().equalsIgnoreCase("https"))) { route.abort(); return; }
-                if(!policy.isSafeReadUrl(target)){route.abort();return;}
+                if (!List.of("GET", "HEAD", "OPTIONS").contains(route.request().method()) || !policy.isSafeReadUrl(target)) {
+                    route.abort();
+                    return;
+                }
                 policy.requirePublicHost(requestUri.getHost());
                 throttleHost(requestUri.getHost());
                 Map<String, String> headers = new HashMap<>(route.request().headers());
@@ -144,17 +194,26 @@ public class PlaywrightScanner {
         });
     }
 
-    private void queueSitemapPages(BrowserContext context,SiteRecord site,Deque<QueuedUrl> queue){
-        try{
-            URI origin=URI.create(site.baseUrl());String root=origin.getScheme()+"://"+origin.getRawAuthority()+"/sitemap.xml";
-            if(!policy.isSafeReadUrl(root))return;
-            try(Page page=context.newPage()){
-                page.setDefaultNavigationTimeout(Math.min(timeoutMs,10000));var response=page.navigate(root,new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                if(response==null||response.status()<200||response.status()>=300)return;
-                Object locs=page.evaluate("() => Array.from(document.getElementsByTagName('*')).filter(e => e.localName === 'loc').map(e => e.textContent.trim())");
-                if(locs instanceof List<?> list)for(Object item:list){try{URI target=policy.canonicalHttpUrl(item.toString());if(policy.isSameOrigin(site.baseUrl(),target.toString())&&!target.getPath().toLowerCase(Locale.ROOT).endsWith(".xml"))queue.addLast(new QueuedUrl(target.toString(),0));}catch(RuntimeException ignored){}}
+    private void queueSitemapPages(BrowserContext context, SiteRecord site, Deque<QueuedUrl> queue,
+                                   Set<String> discovered, List<String> errors) {
+        String root = URI.create(site.baseUrl()).resolve("/sitemap.xml").toString();
+        try (Page page = context.newPage()) {
+            page.setDefaultNavigationTimeout(Math.min(timeoutMs, 10000));
+            Response response = page.navigate(root, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+            if (response == null || response.status() >= 500) {
+                errors.add("Sitemap unavailable");
+                return;
             }
-        }catch(Exception ignored){ }
+            if (!response.ok() || !policy.isSameOrigin(site.baseUrl(), page.url())) return;
+            Object locs = page.evaluate("() => Array.from(document.getElementsByTagName('*')).filter(e => e.localName === 'loc').map(e => e.textContent.trim())");
+            if (locs instanceof List<?> list) for (Object item : list) {
+                try {
+                    URI target = policy.canonicalHttpUrl(item.toString());
+                    if (!target.getPath().toLowerCase(Locale.ROOT).endsWith(".xml"))
+                        enqueue(site, target.toString(), 0, queue, discovered);
+                } catch (IllegalArgumentException ignored) { /* Not a crawlable page. */ }
+            }
+        } catch (Exception ex) { errors.add("Sitemap unavailable: " + safeMessage(ex)); }
     }
 
     private void addAuthHeader(Map<String, String> headers, SiteRecord site) {
@@ -180,12 +239,20 @@ public class PlaywrightScanner {
         if (!cookies.isEmpty()) context.addCookies(cookies);
     }
 
-    private void captureResponse(com.microsoft.playwright.Response response, Map<String, ScanObservation> out) {
+    private void captureResponse(Response response, Map<String, ScanObservation> out, List<String> errors) {
+        String url = policy.redactSensitiveUrl(response.url());
+        if (!response.ok()) {
+            if (response.status() >= 400 && monitored(response.request()))
+                errors.add(url + " returned HTTP " + response.status());
+            return;
+        }
         try {
             Map<String, String> headers = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
             response.allHeaders().forEach((key, value) -> {
                 String normalized = key.toLowerCase(Locale.ROOT);
-                if (normalized.equals("set-cookie")) value = redactSetCookie(value);
+                if (normalized.equals("set-cookie")) {
+                    value = String.join("\n", response.headerValues("set-cookie").stream().map(this::redactSetCookie).toList());
+                }
                 if (List.of("authorization", "proxy-authorization", "www-authenticate", "proxy-authenticate").contains(normalized)) value = "[REDACTED]";
                 if (normalized.equals("content-security-policy") || normalized.equals("content-security-policy-report-only")) value=value.replaceAll("(?i)nonce-[^'\\s;]+","nonce-[REDACTED]");
                 if (normalized.equals("location")) value = redactLocation(response.url(), value);
@@ -196,27 +263,33 @@ public class PlaywrightScanner {
                 Map<String, String> stable = new java.util.TreeMap<>(headers);
                 List.of("date", "content-length", "etag", "last-modified", "expires", "age", "content-encoding", "x-request-id", "x-correlation-id", "traceparent", "server-timing").forEach(stable::remove);
                 String stableContent = json.writeValueAsString(stable);
-                put(out, new ScanObservation("HEADER", policy.redactSensitiveUrl(response.url()), sha256(stableContent.getBytes(StandardCharsets.UTF_8)), content, responseMetadata(response, headers)));
+                put(out, new ScanObservation("HEADER", policy.redactSensitiveUrl(response.url()), sha256(stableContent.getBytes(StandardCharsets.UTF_8)), content, json.writeValueAsString(responseMetadata(response, headers))));
             }
             String type = response.request().resourceType();
             String contentType = headers.getOrDefault("content-type", "").toLowerCase(Locale.ROOT);
             boolean script = type.equalsIgnoreCase("script") || contentType.contains("javascript") || contentType.contains("ecmascript");
             boolean wasm = contentType.contains("application/wasm") || response.url().toLowerCase(Locale.ROOT).matches(".*\\.wasm(?:[?#].*)?$");
-            if (script || wasm) {
-                byte[] body = response.body();
-                if (body.length <= maxResourceBytes) {
-                    String kind = wasm ? "WASM" : "JS";
-                    Map<String,Object> metadata = new LinkedHashMap<>();
-                    metadata.put("encoding", wasm ? "base64" : "utf-8");
-                    try { metadata.putAll(json.readValue(responseMetadata(response, headers), new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>() {})); } catch (Exception ignored) { }
-                    String evidence = wasm ? Base64.getEncoder().encodeToString(body) : new String(body, StandardCharsets.UTF_8);
-                    put(out, new ScanObservation(kind, policy.redactSensitiveUrl(response.url()), sha256(body), evidence, json.writeValueAsString(metadata)));
-                }
+            if (!script && !wasm) return;
+            if (Long.parseLong(headers.getOrDefault("content-length", "0")) > maxResourceBytes) {
+                errors.add(url + " exceeds the resource size limit");
+                return;
             }
-        } catch (Exception ignored) { }
+            byte[] body = response.body();
+            if (body.length > maxResourceBytes) {
+                errors.add(url + " exceeds the resource size limit");
+                return;
+            }
+            Map<String,Object> metadata = responseMetadata(response, headers);
+            metadata.put("encoding", wasm ? "base64" : "utf-8");
+            metadata.put("_size", body.length);
+            String evidence = wasm ? Base64.getEncoder().encodeToString(body) : new String(body, StandardCharsets.UTF_8);
+            put(out, new ScanObservation(wasm ? "WASM" : "JS", url, sha256(body), evidence, json.writeValueAsString(metadata)));
+        } catch (Exception ex) {
+            errors.add(url + " could not collect evidence: " + safeMessage(ex));
+        }
     }
 
-    private void collectInlineScripts(Page page, String pageUrl, Map<String, ScanObservation> out) {
+    private void collectInlineScripts(Frame page, String pageUrl, Map<String, ScanObservation> out, List<String> errors) {
         try {
             @SuppressWarnings("unchecked") List<Map<String, Object>> scripts = (List<Map<String, Object>>) page.locator("script:not([src])").evaluateAll("els => els.map(e => ({type:e.type || '', body:e.textContent || ''}))");
             int index = 0;
@@ -224,26 +297,38 @@ public class PlaywrightScanner {
                 String type = String.valueOf(script.get("type")).toLowerCase(Locale.ROOT);
                 if (!type.isBlank() && !type.contains("javascript") && !type.equals("module") && !type.contains("ecmascript")) continue;
                 String body = String.valueOf(script.get("body")); if (body.isBlank()) continue;
-                String url = pageUrl + (pageUrl.contains("#") ? "&" : "#") + "inline-script-" + index++;
-                Map<String,Object> metadata = new LinkedHashMap<>(); metadata.put("inline", true); metadata.put("_sourcePage", policy.redactSensitiveUrl(pageUrl));
-                put(out, new ScanObservation("JS", url, sha256(body.getBytes(StandardCharsets.UTF_8)), body, json.writeValueAsString(metadata)));
+                String source = policy.redactSensitiveUrl(pageUrl);
+                String url = source + "#inline-script-" + index++;
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > maxResourceBytes) {
+                    errors.add(url + " exceeds the resource size limit");
+                    continue;
+                }
+                Map<String,Object> metadata = Map.of("inline", true, "_sourcePage", source, "_size", bytes.length);
+                put(out, new ScanObservation("JS", url, sha256(bytes), body, json.writeValueAsString(metadata)));
             }
-        } catch (Exception ignored) { }
+        } catch (Exception ex) {
+            errors.add(policy.redactSensitiveUrl(pageUrl) + " could not collect inline scripts: " + safeMessage(ex));
+        }
     }
 
-    private void collectFrames(Page page, Map<String, ScanObservation> out) {
-        for (Page framePage : List.of(page)) {
-            for (com.microsoft.playwright.Frame frame : framePage.frames()) {
-                if (frame.parentFrame() == null) continue;
-                String url = frame.url();
-                if (url == null || url.isBlank() || url.equals("about:blank")) continue;
-                String safeUrl = policy.redactSensitiveUrl(url);
-                Map<String,Object> metadata = new LinkedHashMap<>(); metadata.put("_sourcePage", policy.redactSensitiveUrl(frame.parentFrame().url()));
-                String metadataJson; try { metadataJson = json.writeValueAsString(metadata); } catch (Exception ex) { metadataJson = "{}"; }
-                put(out, new ScanObservation("IFRAME", safeUrl, sha256(safeUrl.getBytes(StandardCharsets.UTF_8)), safeUrl, metadataJson));
+    private void collectFrames(Page page, Map<String, ScanObservation> out, List<String> errors) {
+        for (Frame frame : page.frames()) {
+            if (frame.parentFrame() == null) continue;
+            String url = frame.url();
+            if (url == null || url.isBlank() || url.equals("about:blank")) continue;
+            String safeUrl = policy.redactSensitiveUrl(url);
+            String source = policy.redactSensitiveUrl(frame.parentFrame().url());
+            try {
+                String metadata = json.writeValueAsString(Map.of("_sourcePage", source));
+                put(out, new ScanObservation("IFRAME", safeUrl, sha256(safeUrl.getBytes(StandardCharsets.UTF_8)), safeUrl, metadata));
+                collectInlineScripts(frame, safeUrl, out, errors);
+            } catch (Exception ex) {
+                errors.add(safeUrl + " could not collect iframe: " + safeMessage(ex));
             }
         }
     }
+
     private void put(Map<String, ScanObservation> out, ScanObservation observation) { out.put(observation.kind() + "|" + observation.url(), observation); }
     private String sha256(byte[] input) {
         try { byte[] hash = MessageDigest.getInstance("SHA-256").digest(input); StringBuilder sb = new StringBuilder(); for (byte b : hash) sb.append(String.format("%02x", b)); return sb.toString(); }
@@ -261,10 +346,11 @@ public class PlaywrightScanner {
         try { return policy.redactSensitiveUrl(URI.create(responseUrl).resolve(location).toString()); }
         catch (RuntimeException ex) { return location; }
     }
-    private String responseMetadata(com.microsoft.playwright.Response response, Map<String,String> headers) {
+    private Map<String,Object> responseMetadata(Response response, Map<String,String> headers) {
         Map<String,Object> metadata = new LinkedHashMap<>(headers);
         try { metadata.put("_sourcePage", policy.redactSensitiveUrl(response.request().frame().url())); }
         catch (Exception ignored) { }
-        try { return json.writeValueAsString(metadata); } catch (Exception ex) { return "{}"; }
+        metadata.put("_status", response.status());
+        return metadata;
     }
 }

@@ -52,6 +52,11 @@
         <section class="view" id="view-scripts">
           <div class="page-heading"><div><p class="eyebrow">РЕЕСТР РЕСУРСОВ</p><h1>Скрипты и WASM</h1><p class="muted">SHA-256, текущее состояние и утверждённые эталоны.</p></div><button class="button secondary" data-action="export">↓ Выгрузить реестр</button></div>
           <div class="toolbar"><div class="search-box"><span>⌕</span><input id="script-search" placeholder="Поиск URL"></div><div class="segmented"><button class="selected" data-kind="">Все</button><button data-kind="JS">JS</button><button data-kind="WASM">WASM</button><button data-kind="IFRAME">iframe</button></div></div>
+          <div id="selection-bar" class="hidden">
+            <span id="selection-count" aria-live="polite"></span>
+            <button type="button" class="text-button" id="clear-selection">Снять выделение</button>
+            <button type="button" class="button primary small" id="approve-selected">Одобрить выбранные</button>
+          </div>
           <div id="resource-table" class="table-card"></div>
         </section>
         <section class="view" id="view-headers">

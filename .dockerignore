@@ -1,6 +1,7 @@
 .git
 .env
-target/
+target/*
+!target/pim.jar
 data/
 BRD/
 docs/
